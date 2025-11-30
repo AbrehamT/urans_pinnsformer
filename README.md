@@ -1,7 +1,9 @@
 ## URANS PINNSFORMER
 
 * An attempt at extending the PINNSFormer architecture developed as published in [1] for unsteady and turbulent flow over a cylinder using the URANS PDE.
-* Dataset: OpenFOAM data for a circular cylinder wake flow (Re=3900) [2]
+if __name__ == "__main__":
+    args = config_args.parse_args()
+    run_training(args)* Dataset: OpenFOAM data for a circular cylinder wake flow (Re=3900) [2]
 
 ## References
 

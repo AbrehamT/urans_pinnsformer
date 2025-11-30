@@ -63,7 +63,7 @@ class DecoderLayer(nn.Module):
         x2 = self.act1(x)
         x = x + self.attn(x2, e_outputs, e_outputs)[0]
         x2 = self.act2(x)
-        x = x + self.ff(x2)
+        x = x + self.ff(x2). ,mnb. 
         return x
 
 
