@@ -1,16 +1,3 @@
-"""
-This module defines hyperparameters and command-line arguments for URANS PINNSformer training.
-
-It uses Python's `argparse.ArgumentParser` to provide a structured interface for 
-configuring runtime parameters such as training epochs, model architecture, dataset paths,
-physics-informed loss weights, and other customizable options. These arguments are parsed 
-from the command line and used throughout the training pipeline.
-
-Example:
-    To train a model with custom settings:
-        python main.py --num_epochs 100 --batch_size 32 --device_name 0 --seq_len 10
-"""
-
 import argparse
 
 config_args = argparse.ArgumentParser()
@@ -51,36 +38,6 @@ config_args.add_argument('--heads', type=int, default=2,
 config_args.add_argument('--d_ff', type=int, default=256, 
                         help='Feedforward network dimension')
 
-#----------------------------------- Training Configs -----------------------------------#
-config_args.add_argument('--num_epochs', type=int, default=100, 
-                        help='Number of training epochs')
-config_args.add_argument('--batch_size', type=int, default=16, 
-                        help='Batch size for training')
-config_args.add_argument('--lr', type=float, default=1e-3, 
-                        help='Learning rate for optimizer')
-config_args.add_argument('--optimizer', type=str, default='LBFGS', 
-                        choices=['Adam', 'LBFGS', 'AdamW'], 
-                        help='Optimizer type')
-config_args.add_argument('--weight_decay', type=float, default=0.0, 
-                        help='Weight decay (L2 regularization)')
-config_args.add_argument('--patience', type=int, default=10, 
-                        help='Number of epochs with no improvement for early stopping')
-config_args.add_argument('--gradient_clip', type=float, default=1.0, 
-                        help='Gradient clipping threshold (0=disabled)')
-
-#----------------------------------- Loss Weights -----------------------------------#
-config_args.add_argument('--supervised_weight', type=float, default=1.0, 
-                        help='Weight for supervised loss (data fitting)')
-config_args.add_argument('--physics_weight', type=float, default=1.0, 
-                        help='Weight for physics-informed loss (PDE residual)')
-config_args.add_argument('--boundary_weight', type=float, default=0.0, 
-                        help='Weight for boundary condition loss')
-
-#----------------------------------- Physics Configs -----------------------------------#
-config_args.add_argument('--viscosity', type=float, default=0.01, 
-                        help='Kinematic viscosity (nu) for Navier-Stokes equations')
-config_args.add_argument('--use_turbulent_viscosity', action='store_true', 
-                        help='Whether to use turbulent viscosity (nut) from data')
 
 #----------------------------------- Device & Performance -----------------------------------#
 config_args.add_argument('--device_name', type=str, default='7', 
@@ -103,22 +60,21 @@ config_args.add_argument('--log_dir', type=str, default='./logs',
                         help='Directory for saving training logs')
 config_args.add_argument('--experiment_name', type=str, default='urans_pinnsformer', 
                         help='Name of the experiment (creates subdirectories)')
-config_args.add_argument('--save_every', type=int, default=10, 
-                        help='Save checkpoint every N epochs')
 config_args.add_argument('--log_every', type=int, default=1, 
                         help='Log training metrics every N batches')
 
-#----------------------------------- Resume & Testing -----------------------------------#
-config_args.add_argument('--resume', type=str, default=None, 
-                        help='Path to checkpoint to resume training from')
-config_args.add_argument('--test_only', action='store_true', 
-                        help='Only run testing (requires --resume)')
-config_args.add_argument('--save_predictions', action='store_true', 
-                        help='Save model predictions during testing')
+#----------------------------------- Training Configs -----------------------------------#
+config_args.add_argument('--num_epochs', type=int, default=100, 
+                        help='Number of training epochs')
+config_args.add_argument('--batch_size', type=int, default=4, 
+                        help='Batch size for training')
+config_args.add_argument('--lr', type=float, default=1e-3, 
+                        help='Learning rate for optimizer')
 
-#----------------------------------- Debugging -----------------------------------#
-config_args.add_argument('--debug', action='store_true', 
-                        help='Enable debug mode (smaller dataset, more verbose)')
-config_args.add_argument('--profile', action='store_true', 
-                        help='Enable profiling to measure performance')
-
+#----------------------------------- K-Fold Cross Validation -----------------------------------#
+config_args.add_argument('--use_kfold', action='store_true',
+                        help='Enable K-fold cross validation')
+config_args.add_argument('--n_folds', type=int, default=5, 
+                        help='Number of folds for K-fold cross validation')
+config_args.add_argument('--fold_to_run', type=int, default=None,
+                        help='Specific fold to run (0 to n_folds-1), None=run all folds')

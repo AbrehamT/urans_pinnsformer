@@ -109,7 +109,7 @@ class PINNsformer(nn.Module):
             nn.Linear(d_hidden, d_out)
         ])
 
-    def forward(self, x, y, t, nut):
+    def forward(self, x, y, t):
         src = torch.cat((x,y,t), dim=-1)
         src = self.linear_emb(src)
         e_outputs = self.encoder(src)
@@ -117,7 +117,9 @@ class PINNsformer(nn.Module):
         output = self.linear_out(d_output)
         psi = output[:, :, 0]
         p = output[:, :, 1]
-
+        nut = output[:, :, 2]
+        nut = torch.nn.functional.softplus(nut)
+        
         u = torch.autograd.grad(outputs=psi, inputs = y,   grad_outputs=torch.ones_like(psi), create_graph = True, retain_graph = True)[0]
         v = - torch.autograd.grad(outputs=psi, inputs = x, grad_outputs=torch.ones_like(psi), create_graph = True, retain_graph = True)[0]
         
@@ -150,12 +152,16 @@ class PINNsformer(nn.Module):
                                 grad_outputs=torch.ones_like(nu_eff),
                                 create_graph=True, retain_graph=True)[0]
 
-        # --- Variable-coefficient diffusion ------------------------------
+        # Variable-coefficient diffusion (Not sure if this is correct, might be wrong)
 
         diff_u = nu_eff * (u_xx + u_yy) + nu_x * u_x + nu_y * u_y
         diff_v = nu_eff * (v_xx + v_yy) + nu_x * v_x + nu_y * v_y
 
+        # diff_u = nu_eff * (u_xx + u_yy)
+        # diff_v = nu_eff * (v_xx + v_yy)
+
         # URANS residuals (Using the Eddy Viscosity Model as a constatn, might replace with a models predicition of nut later)
+            # Did replace with models prediction of nut. Disable this and other stuff if u wanna just use the nut provided from the dataset
 
         f_u = u_t + u*u_x + v*u_y + p_x - diff_u
         f_v = v_t + u*v_x + v*v_y + p_y - diff_v
@@ -177,7 +183,8 @@ class PINNsformer(nn.Module):
         output = {
             'f': f_stacked,
             'U': U_stacked,
-            'p': p_out
+            'p': p_out,
+            'nut': nut
         }
 
         return output

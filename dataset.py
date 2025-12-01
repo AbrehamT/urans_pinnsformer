@@ -52,7 +52,6 @@ class URANSDataset(Dataset):
     def _sample_residual_points(self, start_t, end_t):
         """
         Samples random spatio-temporal points for physics-informed residual loss:
-           ∂u/∂t + ∇·(u⊗u) + ∇p − ∇·(ν_eff ∇u) REWRITTEN AS: u_t + u*u_x + p_x - nabla*(v_ff u_x)
         """
         if self.N_residual == 0:
             return None

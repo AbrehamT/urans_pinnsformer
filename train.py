@@ -48,7 +48,12 @@ def train_one_epoch(
 
         if max_spatial_points is not None and N > max_spatial_points:
             # print(f"Sampling {max_spatial_points} spatial points")
+            if is_distributed:
+                torch.manual_seed(batch_idx)
             indices = torch.randperm(N)[:max_spatial_points]
+            if is_distributed:
+                torch.manual_seed(torch.initial_seed())
+            # indices = torch.randperm(N)[:max_spatial_points]
             coords = coords[:, indices, :]
             targets['U'] = targets['U'][:, :, indices, :]
             targets['p'] = targets['p'][:, :, indices, :]
@@ -57,12 +62,8 @@ def train_one_epoch(
         x_flat = coords[:, :, 0].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
         y_flat = coords[:, :, 1].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
         t_flat = times.unsqueeze(-1).repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
+        nut_flat = residuals['nut'].repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
 
-
-        # coords is [batch_size, N, 3]
-        # x_flat = coords[:, :, 0].unsqueeze(1).unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
-        # y_flat = coords[:, :, 1].unsqueeze(1).unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
-        # t_flat = times.unsqueeze(1).unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
         loss_dict = {}
         if is_lbfgs:
             def closure():
@@ -70,8 +71,27 @@ def train_one_epoch(
                 outputs = model(x_flat, y_flat, t_flat)
                 targets_U_flat = targets['U'].reshape(batch_size, -1, 3).repeat(1, seq_len, 1)
                 targets_p_flat = targets['p'].reshape(batch_size, -1, 1).repeat(1, seq_len, 1)
+                
                 supervised_loss = torch.mean((outputs['U'] - targets_U_flat)**2) + torch.mean((outputs['p'] - targets_p_flat)**2)
-                physics_loss = torch.mean(outputs['f']**2)
+                
+                # Separate residual pass for physics loss
+                if residuals is not None:
+                    for key, value in residuals.items():
+                        residuals[key] = value.to(device)
+                    
+                    res_coords = residuals['coords']
+                    res_times = residuals['t']
+                    
+                    x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
+                    y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
+                    t_res = res_times.requires_grad_(True)
+                    nut_res = residuals['nut'].requires_grad_(True)
+
+                    res_outputs = model(x_res, y_res, t_res)    
+                    physics_loss = torch.mean(res_outputs['f']**2)
+                else:
+                    physics_loss = torch.mean(outputs['f']**2)
+                
                 loss = supervised_loss + physics_loss
                 loss_dict['supervised'] = supervised_loss.item()
                 loss_dict['physics'] = physics_loss.item()
@@ -86,7 +106,25 @@ def train_one_epoch(
             targets_U_flat = targets['U'].reshape(batch_size, -1, 3).repeat(1, seq_len, 1)
             targets_p_flat = targets['p'].reshape(batch_size, -1, 1).repeat(1, seq_len, 1)
             supervised_loss = torch.mean((outputs['U'] - targets_U_flat)**2) + torch.mean((outputs['p'] - targets_p_flat)**2)
-            physics_loss = torch.mean(outputs['f']**2)
+            
+            if residuals is not None:
+                for key, value in residuals.items():
+                    residuals[key] = value.to(device)
+                    
+                res_coords = residuals['coords']
+                res_times = residuals['t']
+                    
+                x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
+                y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
+                t_res = res_times.requires_grad_(True)
+                nut_res = residuals['nut'].requires_grad_(True)
+
+                res_outputs = model(x_res, y_res, t_res)    
+                physics_loss = torch.mean(res_outputs['f']**2)
+
+            else:
+                physics_loss = torch.mean(outputs['f']**2)
+            
             loss = supervised_loss + physics_loss
             
             loss_dict['supervised'] = supervised_loss.item()
@@ -154,7 +192,6 @@ def validate_one_epoch(
         seq_len = times.shape[1]
         N = coords.shape[1]
 
-        # Make max_spatial_points configurable - remove hard limit for multi-GPU
         if max_spatial_points is not None and N > max_spatial_points:
             indices = torch.randperm(N)[:max_spatial_points]
             coords = coords[:, indices, :]
@@ -162,12 +199,11 @@ def validate_one_epoch(
             targets['p'] = targets['p'][:, :, indices, :]
             N = max_spatial_points
 
-        # Use torch.set_grad_enabled(True) to enable gradients only for physics loss computation
         with torch.set_grad_enabled(True):
             x_flat = coords[:, :, 0].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
             y_flat = coords[:, :, 1].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
             t_flat = times.unsqueeze(-1).repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
-
+            nut_flat = residuals['nut'].repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
             outputs = model(x_flat, y_flat, t_flat)
             
             targets_U_flat = targets['U'].reshape(batch_size, -1, 3).repeat(1, seq_len, 1)
@@ -177,22 +213,22 @@ def validate_one_epoch(
             supervised_loss = torch.mean((outputs['U'] - targets_U_flat)**2) + torch.mean((outputs['p'] - targets_p_flat)**2)
             physics_loss = torch.mean(outputs['f']**2)
             
-            # if residuals is not None:
-            #     for key, value in residuals.items():
-            #         residuals[key] = value.to(device)
+            if residuals is not None:
+                for key, value in residuals.items():
+                    residuals[key] = value.to(device)
                 
-            #     res_coords = residuals['coords']
-            #     res_times = residuals['t']
+                res_coords = residuals['coords']
+                res_times = residuals['t']
                 
-            #     x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
-            #     y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
-            #     t_res = res_times.requires_grad_(True)
+                x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
+                y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
+                t_res = res_times.requires_grad_(True)
 
-            #     res_outputs = model(x_res, y_res, t_res)    
-            #     # physics_loss = physics_loss + torch.mean(res_outputs['f']**2)
-            #     physics_loss = torch.mean(res_outputs['f']**2)
-            # else:
-            #     physics_loss = torch.mean(outputs['f']**2)
+                res_outputs = model(x_res, y_res, t_res)    
+                # physics_loss = physics_loss + torch.mean(res_outputs['f']**2)
+                physics_loss = torch.mean(res_outputs['f']**2)
+            else:
+                physics_loss = torch.mean(outputs['f']**2)
             loss = supervised_loss + physics_loss
 
         # Extract scalar values and clear computational graph
@@ -234,7 +270,6 @@ def test(
     all_predictions = []
     all_targets = []
     
-    # Only show progress bar on rank 0 for distributed training
     if is_distributed:
         try:
             rank = torch.distributed.get_rank()
@@ -263,12 +298,12 @@ def test(
             targets['p'] = targets['p'][:, :, indices, :]
             N = max_spatial_points
 
-        # Use torch.set_grad_enabled(True) to enable gradients only for physics loss computation
+        # Using torch.set_grad_enabled(True) to enable gradients only for physics loss computation
         with torch.set_grad_enabled(True):
             x_flat = coords[:, :, 0].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
             y_flat = coords[:, :, 1].unsqueeze(-1).repeat(1, seq_len, 1).reshape(batch_size, -1, 1).requires_grad_(True)
             t_flat = times.unsqueeze(-1).repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
-
+            nut_flat = residuals['nut'].repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True) 
             outputs = model(x_flat, y_flat, t_flat)
             
             targets_U_flat = targets['U'].reshape(batch_size, -1, 3).repeat(1, seq_len, 1)
@@ -278,30 +313,28 @@ def test(
             supervised_loss = torch.mean((outputs['U'] - targets_U_flat)**2) + torch.mean((outputs['p'] - targets_p_flat)**2)
             physics_loss = torch.mean(outputs['f']**2)
             
-            # if residuals is not None:
-            #     for key, value in residuals.items():
-            #         residuals[key] = value.to(device)
+            if residuals is not None:
+                for key, value in residuals.items():
+                    residuals[key] = value.to(device)
                 
-            #     res_coords = residuals['coords']
-            #     res_times = residuals['t']
+                res_coords = residuals['coords']
+                res_times = residuals['t']
                 
-            #     x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
-            #     y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
-            #     t_res = res_times.requires_grad_(True)
+                x_res = res_coords[:, :, 0].unsqueeze(-1).requires_grad_(True)
+                y_res = res_coords[:, :, 1].unsqueeze(-1).requires_grad_(True)
+                t_res = res_times.requires_grad_(True)
 
-            #     res_outputs = model(x_res, y_res, t_res)    
-            #     physics_loss = torch.mean(res_outputs['f']**2)
-            #     # physics_loss = physics_loss + torch.mean(res_outputs['f']**2)
-            # else:
-            #     physics_loss = torch.mean(outputs['f']**2)
+                res_outputs = model(x_res, y_res, t_res)    
+                physics_loss = torch.mean(res_outputs['f']**2)
+                # physics_loss = physics_loss + torch.mean(res_outputs['f']**2)
+            else:
+                physics_loss = torch.mean(outputs['f']**2)
             loss = supervised_loss + physics_loss
         
-        # Extract scalar values before storing predictions
         total_test_loss += loss.item()
         total_supervised_loss += supervised_loss.item()
         total_physics_loss += physics_loss.item()
         
-        # Move outputs to CPU and detach before appending to avoid memory accumulation
         all_predictions.append({
             'U': outputs['U'].detach().cpu(),
             'p': outputs['p'].detach().cpu(),
@@ -312,7 +345,6 @@ def test(
             'p': targets['p'].cpu()
         })
         
-        # Clear cache to free memory
         del x_flat, y_flat, t_flat, outputs, loss, supervised_loss, physics_loss
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
