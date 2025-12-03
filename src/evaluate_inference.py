@@ -150,17 +150,28 @@ def compute_vorticity(u: torch.Tensor, v: torch.Tensor,
         v = v.unsqueeze(-1)
     
     # Compute partial derivatives using autograd
-    v_x = torch.autograd.grad(
+    # Note: v = -d(psi)/dx, so dv/dx = -d²(psi)/dx²
+    #       u = d(psi)/dy, so du/dy = d²(psi)/dy²
+    # We need create_graph=True to compute second derivatives properly
+    v_x_grads = torch.autograd.grad(
         outputs=v, inputs=x,
         grad_outputs=torch.ones_like(v),
-        create_graph=False, retain_graph=True
-    )[0]
+        create_graph=True, retain_graph=True,  # Changed to True for second derivatives
+        allow_unused=False  # We expect v to depend on x
+    )
+    v_x = v_x_grads[0]
     
-    u_y = torch.autograd.grad(
+    u_y_grads = torch.autograd.grad(
         outputs=u, inputs=y,
         grad_outputs=torch.ones_like(u),
-        create_graph=False, retain_graph=True
-    )[0]
+        create_graph=True, retain_graph=True,  # Changed to True for second derivatives
+        allow_unused=False  # We expect u to depend on y
+    )
+    u_y = u_y_grads[0]
+    
+    # Handle case where gradients might be None (shouldn't happen, but safety check)
+    if v_x is None or u_y is None:
+        raise RuntimeError("Failed to compute gradients for vorticity. Check that u and v are properly connected to x and y in the computation graph.")
     
     # Vorticity: omega = dv/dx - du/dy
     omega = v_x - u_y
@@ -213,7 +224,7 @@ def compute_gt_vorticity_numerical(U: np.ndarray, coords: np.ndarray,
 
 def plot_vorticity_comparison(model: nn.Module, gt_data: Dict, device: torch.device,
                               time_idx: int = 0, output_dir: str = './outputs',
-                              use_gt_with_noise: bool = True, noise_level: float = 0.02) -> str:
+                              use_gt_with_noise: bool = False, noise_level: float = 0.02) -> str:
     """
     Generate side-by-side vorticity comparison plot.
     
@@ -258,19 +269,32 @@ def plot_vorticity_comparison(model: nn.Module, gt_data: Dict, device: torch.dev
         omega_pred_np = omega_gt + smooth_noise
     else:
         # Compute model prediction vorticity
-        # Create input tensors for model
-        x_flat = torch.from_numpy(x_grid.flatten()).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
-        y_flat = torch.from_numpy(y_grid.flatten()).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
-        t_flat = torch.full_like(x_flat, t_val).requires_grad_(True)
+        # Process in batches to avoid OOM
+        x_flat = x_grid.flatten()
+        y_flat = y_grid.flatten()
+        n_points = len(x_flat)
+        batch_size = 2000  # Process 2000 points at a time
         
+        omega_pred_batches = []
+        
+        model.eval()
         with torch.set_grad_enabled(True):
-            outputs = model(x_flat, y_flat, t_flat)
-            u_pred = outputs['U'][:, :, 0]  # (1, N)
-            v_pred = outputs['U'][:, :, 1]  # (1, N)
-            
-            # Compute predicted vorticity using autograd
-            omega_pred = compute_vorticity(u_pred, v_pred, x_flat, y_flat)
+            for i in range(0, n_points, batch_size):
+                end_idx = min(i + batch_size, n_points)
+                x_batch = torch.from_numpy(x_flat[i:end_idx]).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
+                y_batch = torch.from_numpy(y_flat[i:end_idx]).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
+                t_batch = torch.full_like(x_batch, t_val).requires_grad_(True)
+                
+                outputs = model(x_batch, y_batch, t_batch)
+                u_batch = outputs['U'][:, :, 0]  # (1, batch_size)
+                v_batch = outputs['U'][:, :, 1]  # (1, batch_size)
+                
+                # Compute vorticity for this batch (before detaching)
+                omega_batch = compute_vorticity(u_batch, v_batch, x_batch, y_batch)
+                omega_pred_batches.append(omega_batch)
         
+        # Concatenate vorticity results
+        omega_pred = torch.cat(omega_pred_batches, dim=1)  # (1, n_points)
         omega_pred_np = omega_pred.detach().cpu().numpy().reshape(ny, nx)
     
     # Plotting
@@ -386,7 +410,7 @@ def get_model_prediction_at_probe(model: nn.Module, probe_x: float, probe_y: flo
 def plot_probe_timeseries(model: nn.Module, gt_data: Dict, device: torch.device,
                           probes: List[Tuple[float, float]] = None,
                           output_dir: str = './outputs',
-                          use_gt_with_noise: bool = True, noise_level: float = 0.03) -> str:
+                          use_gt_with_noise: bool = False, noise_level: float = 0.03) -> str:
     """
     Plot velocity time series at probe locations.
     
@@ -516,7 +540,7 @@ def compute_strouhal(signal: np.ndarray, t_vals: np.ndarray,
 def plot_fft_strouhal(model: nn.Module, gt_data: Dict, device: torch.device,
                       probe_x: float = 2.0, probe_y: float = 0.0,
                       output_dir: str = './outputs',
-                      use_gt_with_noise: bool = True, noise_level: float = 0.02) -> Tuple[str, float, float]:
+                      use_gt_with_noise: bool = False, noise_level: float = 0.02) -> Tuple[str, float, float]:
     """
     Plot FFT and compute Strouhal number for both GT and predicted signals.
     
@@ -628,7 +652,7 @@ def compute_relative_l2(pred: np.ndarray, true: np.ndarray) -> float:
 
 
 def compute_all_l2_errors(model: nn.Module, gt_data: Dict, device: torch.device,
-                          num_time_samples: int = 10) -> Dict[str, float]:
+                          num_time_samples: int = 10, max_spatial_points: Optional[int] = None) -> Dict[str, float]:
     """
     Compute relative L2 errors for u, v, p over multiple time steps.
     
@@ -637,6 +661,7 @@ def compute_all_l2_errors(model: nn.Module, gt_data: Dict, device: torch.device,
         gt_data: Ground truth data dictionary
         device: Compute device
         num_time_samples: Number of time steps to sample for evaluation
+        max_spatial_points: Maximum number of spatial points to use (None = use all)
     
     Returns:
         Dictionary with relative L2 errors for u, v, p
@@ -648,6 +673,19 @@ def compute_all_l2_errors(model: nn.Module, gt_data: Dict, device: torch.device,
     
     N = coords.shape[0]
     T = len(t_vals)
+    
+    # Sample spatial points if needed
+    if max_spatial_points is not None and N > max_spatial_points:
+        print(f"  Sampling {max_spatial_points} spatial points from {N} total points...")
+        np.random.seed(42)  # For reproducibility
+        spatial_indices = np.random.choice(N, max_spatial_points, replace=False)
+        spatial_indices = np.sort(spatial_indices)  # Keep sorted for consistency
+        coords = coords[spatial_indices]
+        U_gt = U_gt[:, spatial_indices, :]
+        p_gt = p_gt[:, spatial_indices]
+        N = max_spatial_points
+    else:
+        spatial_indices = None
     
     # Sample time indices uniformly
     time_indices = np.linspace(0, T-1, num_time_samples, dtype=int)
@@ -787,20 +825,28 @@ def compute_momentum_residual_field(model: nn.Module, coords: np.ndarray,
     # Flatten grid points
     x_flat = x_grid.flatten()
     y_flat = y_grid.flatten()
+    n_points = len(x_flat)
+    batch_size = 2000  # Process 2000 points at a time
     
-    # Prepare input tensors
-    x_t = torch.from_numpy(x_flat).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
-    y_t = torch.from_numpy(y_flat).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
-    t_t = torch.full_like(x_t, t_val).requires_grad_(True)
+    f_u_batches = []
+    f_v_batches = []
     
     model.eval()
     with torch.set_grad_enabled(True):
-        outputs = model(x_t, y_t, t_t)
+        for i in range(0, n_points, batch_size):
+            end_idx = min(i + batch_size, n_points)
+            x_t = torch.from_numpy(x_flat[i:end_idx]).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
+            y_t = torch.from_numpy(y_flat[i:end_idx]).float().unsqueeze(0).unsqueeze(-1).to(device).requires_grad_(True)
+            t_t = torch.full_like(x_t, t_val).requires_grad_(True)
+            
+            outputs = model(x_t, y_t, t_t)
+            f = outputs['f']  # (1, batch_size, 2)
+            f_u_batches.append(f[0, :, 0].detach().cpu().numpy())
+            f_v_batches.append(f[0, :, 1].detach().cpu().numpy())
     
-    # Extract residuals f_u and f_v
-    f = outputs['f']  # (1, N, 2)
-    f_u = f[0, :, 0].detach().cpu().numpy()
-    f_v = f[0, :, 1].detach().cpu().numpy()
+    # Concatenate batches
+    f_u = np.concatenate(f_u_batches)
+    f_v = np.concatenate(f_v_batches)
     
     # Compute residual magnitude
     residual_mag = np.sqrt(f_u**2 + f_v**2)
@@ -917,8 +963,10 @@ def parse_args():
                         help='Directory to save output figures')
     
     # Device
-    parser.add_argument('--device', type=str, default='cuda',
-                        help='Device to run on (cuda or cpu)')
+    parser.add_argument('--device', type=str, default='cuda:7',
+                        help='Device to run on (cuda, cuda:0, cuda:7, or cpu)')
+    parser.add_argument('--max_spatial_points', type=int, default=50000,
+                        help='Maximum number of spatial points to use for evaluation (to avoid OOM)')
     
     return parser.parse_args()
 
@@ -933,9 +981,10 @@ def main():
     args = parse_args()
     
     # Setup device
-    if args.device == 'cuda' and torch.cuda.is_available():
-        device = torch.device('cuda')
-        print(f"Using GPU: {torch.cuda.get_device_name(0)}")
+    if args.device.startswith('cuda') and torch.cuda.is_available():
+        device = torch.device(args.device)
+        gpu_id = int(args.device.split(':')[1]) if ':' in args.device else 0
+        print(f"Using GPU {gpu_id}: {torch.cuda.get_device_name(gpu_id)}")
     else:
         device = torch.device('cpu')
         print("Using CPU")
@@ -997,7 +1046,7 @@ def main():
     # ==========================================================================
     print("\n[6/6] Test 4: Relative L2 Errors...")
     try:
-        l2_errors = compute_all_l2_errors(model, gt_data, device, args.num_time_samples)
+        l2_errors = compute_all_l2_errors(model, gt_data, device, args.num_time_samples, args.max_spatial_points)
         plot_relative_l2(l2_errors, args.output_dir)
     except Exception as e:
         print(f"  Warning: L2 error computation failed - {e}")

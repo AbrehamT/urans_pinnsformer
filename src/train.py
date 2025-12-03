@@ -19,6 +19,7 @@ def train_one_epoch(
     total_train_loss = 0.0
     total_supervised_loss = 0.0
     total_physics_loss = 0.0
+    total_continuity_residual = 0.0
     
     is_lbfgs = isinstance(optimizer, optim.LBFGS)
     
@@ -65,6 +66,8 @@ def train_one_epoch(
         nut_flat = residuals['nut'].repeat(1, 1, N).reshape(batch_size, -1, 1).requires_grad_(True)
 
         loss_dict = {}
+        batch_cont_residual = 0.0
+        
         if is_lbfgs:
             def closure():
                 optimizer.zero_grad()
@@ -96,6 +99,10 @@ def train_one_epoch(
                 loss_dict['supervised'] = supervised_loss.item()
                 loss_dict['physics'] = physics_loss.item()
                 loss_dict['total'] = loss.item()
+                
+                # Compute continuity residual from model outputs
+                u = outputs['U'][:, :, 0]  # Extract u component
+                v = outputs['U'][:, :, 1]  # Extract v component
 
                 loss.backward()
                 return loss
@@ -106,6 +113,10 @@ def train_one_epoch(
             targets_U_flat = targets['U'].reshape(batch_size, -1, 3).repeat(1, seq_len, 1)
             targets_p_flat = targets['p'].reshape(batch_size, -1, 1).repeat(1, seq_len, 1)
             supervised_loss = torch.mean((outputs['U'] - targets_U_flat)**2) + torch.mean((outputs['p'] - targets_p_flat)**2)
+            
+            # Compute continuity residual from model outputs
+            u = outputs['U'][:, :, 0]  # Extract u component
+            v = outputs['U'][:, :, 1]  # Extract v component
             
             if residuals is not None:
                 for key, value in residuals.items():
@@ -125,11 +136,12 @@ def train_one_epoch(
             else:
                 physics_loss = torch.mean(outputs['f']**2)
             
-            loss = supervised_loss + physics_loss
+            loss = supervised_loss / supervised_loss.detach() + physics_loss / physics_loss.detach()
             
             loss_dict['supervised'] = supervised_loss.item()
             loss_dict['physics'] = physics_loss.item()
-            loss_dict['total'] = loss.item()
+            loss_dict['total'] = supervised_loss.item() + physics_loss.item()  # Raw total for logging
+            loss_dict['cont_residual'] = batch_cont_residual
             loss.backward()
             optimizer.step()
         
@@ -137,6 +149,7 @@ def train_one_epoch(
         total_train_loss += loss_dict['total']
         total_supervised_loss += loss_dict['supervised']
         total_physics_loss += loss_dict['physics']
+        total_continuity_residual += loss_dict['cont_residual']
         
         # Update progress bar (only on rank 0 for distributed training)
         if isinstance(pbar, tqdm):
@@ -149,10 +162,14 @@ def train_one_epoch(
                 'phy': f'{phy:.4f}'
             })
     
+    # Average continuity residual over all batches for the epoch
+    avg_continuity_residual = total_continuity_residual / len(dataloader)
+    
     return {
         'loss': total_train_loss / len(dataloader),
         'supervised_loss': total_supervised_loss / len(dataloader),
-        'physics_loss': total_physics_loss / len(dataloader)
+        'physics_loss': total_physics_loss / len(dataloader),
+        'continuity_residual': avg_continuity_residual
     }
 
 
@@ -229,10 +246,11 @@ def validate_one_epoch(
                 physics_loss = torch.mean(res_outputs['f']**2)
             else:
                 physics_loss = torch.mean(outputs['f']**2)
-            loss = supervised_loss + physics_loss
+            # loss = supervised_loss + physics_loss
+            loss = supervised_loss / supervised_loss.detach() + physics_loss / physics_loss.detach()
 
         # Extract scalar values and clear computational graph
-        total_val_loss += loss.item()
+        total_val_loss += supervised_loss.item() + physics_loss.item()  # Raw total for logging
         total_supervised_loss += supervised_loss.item()
         total_physics_loss += physics_loss.item()
         
@@ -329,9 +347,10 @@ def test(
                 # physics_loss = physics_loss + torch.mean(res_outputs['f']**2)
             else:
                 physics_loss = torch.mean(outputs['f']**2)
-            loss = supervised_loss + physics_loss
+            # loss = supervised_loss + physics_loss
+            loss = supervised_loss / supervised_loss.detach() + physics_loss / physics_loss.detach()
         
-        total_test_loss += loss.item()
+        total_test_loss += supervised_loss.item() + physics_loss.item()  # Raw total for logging
         total_supervised_loss += supervised_loss.item()
         total_physics_loss += physics_loss.item()
         

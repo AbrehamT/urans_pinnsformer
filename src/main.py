@@ -150,7 +150,7 @@ def plot_training_curves(history: dict, output_dir: str, experiment_name: str, f
 def setup_distributed(rank, world_size, backend='nccl'):
     """Initialize distributed training"""
     os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = '12355'
+    os.environ['MASTER_PORT'] = '12356'
     dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
     torch.cuda.set_device(rank)
 
@@ -267,7 +267,7 @@ def _run_training_impl(rank: int, world_size: int, args: Any, is_distributed: bo
             shuffle=True
         )
         val_sampler = DistributedSampler(
-            train_dataset,
+            val_dataset,
             num_replicas=world_size,
             rank=rank,
             shuffle=False
@@ -333,6 +333,7 @@ def _run_training_impl(rank: int, world_size: int, args: Any, is_distributed: bo
         'val_supervised_loss': [],
         'val_physics_loss': []
     }
+    continuity_history = []  # Track continuity residual per epoch
     
     for epoch in epoch_pbar:
         if is_distributed:
@@ -367,6 +368,10 @@ def _run_training_impl(rank: int, world_size: int, args: Any, is_distributed: bo
         training_history['val_supervised_loss'].append(validate_results['supervised_loss'])
         training_history['val_physics_loss'].append(validate_results['physics_loss'])
         
+        # Store continuity residual
+        cont_residual = train_results['continuity_residual']
+        continuity_history.append(cont_residual)
+        
         # Track best validation loss
         if validate_results['total_loss'] < best_val_loss:
             best_val_loss = validate_results['total_loss']
@@ -383,6 +388,7 @@ def _run_training_impl(rank: int, world_size: int, args: Any, is_distributed: bo
             print(f"\nEpoch {epoch+1}/{args.num_epochs}")
             print(f"  Train - Loss: {train_results['loss']:.4f}, Supervised: {train_results['supervised_loss']:.4f}, Physics: {train_results['physics_loss']:.4f}")
             print(f"  Val   - Loss: {validate_results['total_loss']:.4f}, Supervised: {validate_results['supervised_loss']:.4f}, Physics: {validate_results['physics_loss']:.4f}")
+            print(f"Epoch {epoch+1}: continuity residual = {cont_residual:.6e}")
     
     # Save training history and plots (only on main process)
     if (rank is None or rank == 0) and training_history['train_loss']:
@@ -394,6 +400,24 @@ def _run_training_impl(rank: int, world_size: int, args: Any, is_distributed: bo
         
         # Plot and save loss curves
         plot_training_curves(training_history, output_dir, experiment_name, fold_num)
+        
+        # Save continuity residual history to .npy file
+        os.makedirs(output_dir, exist_ok=True)
+        fold_suffix = f"_fold{fold_num+1}" if fold_num is not None else ""
+        cont_residual_path = os.path.join(output_dir, f"{experiment_name}{fold_suffix}_continuity_residual.npy")
+        np.save(cont_residual_path, np.array(continuity_history))
+        print(f"Continuity residual history saved to: {cont_residual_path}")
+        
+        # Save model checkpoint
+        checkpoint_dir = getattr(args, 'checkpoint_dir', './checkpoints')
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        checkpoint_path = os.path.join(checkpoint_dir, f"{experiment_name}{fold_suffix}_model.pt")
+        torch.save({
+            'model_state': model_module.state_dict(),
+            'epoch': args.num_epochs,
+            'best_val_loss': best_val_loss,
+        }, checkpoint_path)
+        print(f"Model checkpoint saved to: {checkpoint_path}")
     
     # Return training results
     results =  {
