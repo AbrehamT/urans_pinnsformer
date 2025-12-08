@@ -2,3 +2,5 @@ data/
 constant/
 .env
 **/.env
+evaluate_performance.py
+.gitignore
