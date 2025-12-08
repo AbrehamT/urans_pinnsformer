@@ -2,5 +2,3 @@ data/
 constant/
 .env
 **/.env
-evaluate_inference.py
-.gitignore
