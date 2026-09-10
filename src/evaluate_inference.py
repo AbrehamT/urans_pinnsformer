@@ -1060,6 +1060,765 @@ def main():
         plot_momentum_residual_map(model, gt_data, device, time_idx, args.output_dir)
     except Exception as e:
         print(f"  Warning: Momentum residual map failed - {e}")
+Here’s a consolidated summary of the architecture we converged on.
+
+## Core goal
+
+You want a multi-agent scientific reasoning system that starts from a knowledge graph of materials concepts and literature relationships, builds a grounded probabilistic belief about the design space, and then uses that belief to design synthesis and characterization experiments.
+
+The system should avoid free-form “LLM debate” where agents persuade each other through language. Instead, agents should debate structured scientific objects whose claims are tied to traceable evidence.
+
+The key principle became:
+
+$$
+\boxed{
+\text{LLMs propose and critique}
+\qquad
+\text{math + evidence determine belief}
+}
+$$
+
+The LLMs are responsible for interpretation, hypothesis generation, model structure, criticism, and experiment design. They should not directly assign the final probabilities that constitute the system's belief.
+
+---
+
+## 1. Starting point: Knowledge graph + literature
+
+Let
+
+$$
+K
+$$
+
+be the materials knowledge graph and
+
+$$
+D
+$$
+
+be the underlying literature/evidence.
+
+The KG may contain relationships such as
+
+$$
+T_{\text{sinter}}
+\rightarrow
+\text{grain size}
+\rightarrow
+\text{conductivity},
+$$
+
+or
+
+$$
+\text{dopant concentration}
+\rightarrow
+\text{vacancy concentration}
+\rightarrow
+\text{ionic conductivity}.
+$$
+
+The graph itself provides scientific structure, entities, relationships, and provenance, but it does not automatically provide a probabilistic model.
+
+An edge saying
+
+$$
+T \rightarrow d
+$$
+
+does not yet tell us quantitatively how much changing \(T\) changes \(d\), how uncertain that relationship is, or whether another variable such as dwell time needs to be included.
+
+That is where the first set of agents operates.
+
+---
+
+# 2. First agent stage: model debate
+
+The agents first argue about **what model of the material system is justified by the KG and literature**.
+
+For example, different agents might propose:
+
+$$
+M_1:
+T\rightarrow d\rightarrow\sigma
+$$
+
+versus
+
+$$
+M_2:
+(T,t_{\text{dwell}})
+\rightarrow d
+\rightarrow\sigma
+$$
+
+versus
+
+$$
+M_3:
+T\rightarrow d\rightarrow\sigma,
+\qquad
+T\rightarrow\sigma.
+$$
+
+The disagreement is therefore not simply:
+
+> “I think temperature is important.”
+
+It becomes:
+
+> “Does the evidence justify a direct temperature-to-property relationship, or is that effect mediated through grain size?”
+
+The agents can debate things such as missing variables, causal directions, confounding variables, functional forms, whether an effect is monotonic or nonlinear, what latent states matter, and whether particular KG edges actually have sufficient literature support.
+
+Importantly, they do **not necessarily need to agree on a single model**.
+
+A legitimate output of this stage is
+
+$$
+\{M_1,M_2,\ldots,M_n\}.
+$$
+
+---
+
+# 3. Evidence tracer
+
+The evidence tracer is a persistent service used throughout the system rather than merely another debating agent.
+
+Its job is to ground scientific claims in actual provenance.
+
+If an agent proposes
+
+$$
+T\rightarrow d,
+$$
+
+the evidence tracer can determine which papers support that relation, which figures/tables/measurements contain quantitative information, whether the evidence is qualitative or quantitative, whether multiple papers reuse the same underlying experimental dataset, whether evidence conflicts, and what experimental conditions accompanied the observation.
+
+This addresses a major concern you raised earlier: **evidence amplification**.
+
+Five papers citing the same original experiment should not become five independent pieces of evidence.
+
+Ideally the evidence graph distinguishes:
+
+$$
+\text{paper}
+\rightarrow
+\text{claim}
+\rightarrow
+\text{underlying experiment}.
+$$
+
+Then the system can count independent experiments rather than citations.
+
+The evidence tracer is used during both model debate and experiment debate.
+
+---
+
+# 4. Formalizing the models
+
+Once an agent proposes a model \(M_i\), that qualitative scientific structure must be converted into an explicit statistical model.
+
+For example:
+
+$$
+M_i:
+T\rightarrow d\rightarrow\sigma
+$$
+
+might become
+
+$$
+d_j
+\sim
+\mathcal N(
+\beta_0+\beta_1T_j,
+\sigma_d^2
+)
+$$
+
+and
+
+$$
+\log\sigma_j
+\sim
+\mathcal N(
+\alpha_0+\alpha_1d_j,
+\sigma_\sigma^2
+).
+$$
+
+Then
+
+$$
+\theta_i
+=
+\{
+\beta_0,\beta_1,\sigma_d,
+\alpha_0,\alpha_1,\sigma_\sigma
+\}
+$$
+
+contains that model's unknown parameters.
+
+The agents are therefore proposing the **model structure and parameterization**, rather than directly claiming values for those parameters.
+
+---
+
+# 5. Compiler / validation layer
+
+We discussed not allowing agents to write arbitrary probabilistic-programming code and simply trusting it.
+
+Instead, an agent could emit a constrained structured representation describing things such as the relation, variables, proposed functional form, likelihood family, priors, and supporting evidence IDs.
+
+For example conceptually:
+
+```yaml
+cause: sintering_temperature
+effect: grain_size
+
+functional_form: linear
+likelihood: normal
+
+parameters:
+  slope:
+    prior: normal
+
+evidence:
+  - experiment_17
+  - experiment_48
+```
+
+A deterministic validation/compiler layer checks this specification and translates it into a valid probabilistic model.
+
+This creates a safety boundary between:
+
+$$
+\text{LLM reasoning}
+$$
+
+and
+
+$$
+\text{actual mathematical inference}.
+$$
+
+---
+
+# 6. Bayesian inference engine
+
+The inference engine is not another debating agent.
+
+It could be something like PyMC, NumPyro, Stan, or Pyro.
+
+Given
+
+$$
+M_i
+$$
+
+and provenance-cleaned evidence
+
+$$
+D,
+$$
+
+it estimates
+
+$$
+p(\theta_i\mid D,M_i).
+$$
+
+That represents uncertainty about the parameters of a particular scientific model.
+
+For example, instead of an LLM saying
+
+> “temperature probably strongly increases grain size,”
+
+the inference engine might determine something like
+
+$$
+P(\beta_1>0\mid D,M_i)=0.93.
+$$
+
+The numerical confidence therefore comes from evidence and inference rather than from the LLM's linguistic confidence.
+
+---
+
+# 7. Uncertainty over the models themselves
+
+We then extended the belief state from merely
+
+$$
+p(\theta_i\mid D,M_i)
+$$
+
+to uncertainty over the candidate models:
+
+$$
+p(M_i\mid D).
+$$
+
+For example:
+
+$$
+P(M_1\mid D)=0.47,
+$$
+
+$$
+P(M_2\mid D)=0.45,
+$$
+
+$$
+P(M_3\mid D)=0.08.
+$$
+
+This means the system does not have to prematurely collapse scientific uncertainty into a single hypothesis.
+
+The full belief state can therefore be written as
+
+$$
+\boxed{
+B
+=
+p(M,\theta\mid D,K)
+}
+$$
+
+or factored as
+
+$$
+p(M,\theta\mid D,K)
+=
+p(\theta\mid M,D,K)
+p(M\mid D,K).
+$$
+
+This is what we ultimately meant by the system's **probabilistic parameterization of the knowledge graph**.
+
+It is not the KG itself.
+
+It is the probabilistic scientific model constructed from the KG and its associated evidence.
+
+---
+
+# 8. Second agent stage: experiment debate
+
+Only after establishing the current belief state do the agents move into serious experiment design.
+
+So there are really two distinct debates:
+
+$$
+\boxed{
+\text{Model debate}
+\rightarrow
+\text{What should we believe?}
+}
+$$
+
+followed by
+
+$$
+\boxed{
+\text{Experiment debate}
+\rightarrow
+\text{What should we do?}
+}
+$$
+
+The second group can be the same LLMs under different roles, or separate agents.
+
+All of them should share the same current belief state:
+
+$$
+B=p(M,\theta\mid D,K).
+$$
+
+Now they reason about what experiment would best reduce the important uncertainties or find an improved material.
+
+---
+
+# 9. Formal definition of an experiment
+
+We defined a complete experiment as
+
+$$
+\boxed{
+e=(x,u,m,g,r)\in\mathcal E
+}
+$$
+
+where:
+
+$$
+x
+$$
+
+is the material/recipe specification: composition, dopants, precursor ratios, solvent, substrate, etc.
+
+$$
+u
+$$
+
+is the synthesis/process intervention: temperature, ramp rate, dwell time, atmosphere, pressure, mixing protocol, annealing, cooling rate, deposition parameters, and similar controllable process variables.
+
+$$
+m
+$$
+
+is the characterization/measurement plan: XRD, XPS, SEM, TEM, EIS, Raman, measurement conditions, resolution, sampling locations, and so on.
+
+$$
+g
+$$
+
+is the comparison/control structure: blanks, matched samples, baselines, reference compositions, ablations, control temperatures, etc.
+
+$$
+r
+$$
+
+is the replication/sampling design: number of samples, repeated measurements, specimen selection, replication structure, etc.
+
+And
+
+$$
+\mathcal E
+$$
+
+is the feasible experiment space after accounting for physical, safety, equipment, cost, and time constraints.
+
+A critical point from our discussion was that **controllable process parameters are not merely confounders**.
+
+If you can deliberately set annealing temperature, it is an experimental intervention:
+
+$$
+do(T_{\text{anneal}}=1100^\circ C).
+$$
+
+This allows experiment design to cover the whole synthesis process rather than just composition.
+
+---
+
+# 10. Characterization is part of experiment design
+
+We also made characterization an explicit part of \(e\), rather than something selected afterward.
+
+That matters because an experiment does not only determine what material gets produced. It determines **what information you will be capable of obtaining from that material**.
+
+Suppose two competing models predict different oxidation states but similar conductivity.
+
+Measuring only conductivity may therefore tell you little about which model is correct.
+
+Adding XPS could make the experiment much more informative.
+
+Characterization can be represented through an observation model such as
+
+$$
+p(o\mid z,y,m),
+$$
+
+where \(z\) represents latent material states, \(y\) target properties, \(m\) the chosen measurement process, and \(o\) the measurements you actually observe.
+
+Thus the agents jointly design
+
+$$
+\text{what to make}
++
+\text{how to make it}
++
+\text{what to measure}
++
+\text{what controls are required}.
+$$
+
+---
+
+# 11. Evaluating experiments before performing them
+
+You raised the important question:
+
+> How can we calculate expected improvement when we haven't even designed or conducted an experiment yet?
+
+The answer is that the current belief state generates **counterfactual possible outcomes**.
+
+For any candidate experiment \(e\),
+
+$$
+p(O_e\mid e,D)
+$$
+
+describes what the current model believes we might observe if that experiment were performed.
+
+More fully,
+
+$$
+p(O_e\mid e,D)
+=
+\sum_i
+\int
+p(O_e\mid e,\theta_i,M_i)
+p(\theta_i\mid M_i,D)
+p(M_i\mid D)
+\,d\theta_i.
+$$
+
+You can then imagine each possible outcome, update the belief state as though that outcome occurred, calculate how useful the resulting knowledge would be, and average over all possible outcomes.
+
+No physical experiment has to occur to calculate this expectation.
+
+This is the foundation of Bayesian experimental design.
+
+---
+
+# 12. Expected information gain and expected value
+
+If the goal is reducing scientific uncertainty, candidate experiments can be ranked using expected information gain:
+
+$$
+\mathrm{EIG}(e)
+=
+\mathbb E_{O_e}
+\left[
+D_{KL}
+\left(
+p(\Theta\mid D,O_e,e)
+\|
+p(\Theta\mid D)
+\right)
+\right].
+$$
+
+If the goal is ultimately better decision-making, Expected Value of Sample Information is even more relevant:
+
+$$
+\mathrm{EVSI}(e)
+=
+\mathbb E_o
+\left[
+\max_a
+\mathbb E[U(a,\theta)\mid D,o,e]
+\right]
+-
+\max_a
+\mathbb E[U(a,\theta)\mid D].
+$$
+
+Conceptually, EVSI asks:
+
+> If I perform this experiment, how much better do I expect my eventual scientific decision to become because of the information it gives me?
+
+Thus the agents can propose experiments, but the scoring comes from the current probabilistic model.
+
+---
+
+# 13. How the experiment agents argue
+
+Experiment agents should not simply say that one experiment “looks better.”
+
+They modify a shared structured experiment specification.
+
+For example, one agent proposes:
+
+$$
+e_1 =
+\{\text{1100°C},\text{XRD},\text{EIS}\}.
+$$
+
+Another responds that XRD and EIS cannot distinguish two competing defect mechanisms and proposes XPS:
+
+$$
+e_2 =
+\{\text{1100°C},\text{XRD},\text{XPS},\text{EIS}\}.
+$$
+
+Another realizes temperature and dwell time are being changed simultaneously and proposes a matched control.
+
+Now the disagreement is about measurable changes in expected scientific utility.
+
+An agent's critique should effectively amount to:
+
+$$
+EU(e_{\text{modified}})
+>
+EU(e_{\text{current}}).
+$$
+
+---
+
+# 14. When experiment design stops
+
+You suggested something Nash-equilibrium-like.
+
+We refined that idea.
+
+Strictly speaking, if all agents share the same objective, this is not necessarily a Nash equilibrium in the game-theoretic sense.
+
+It is closer to an **\(\epsilon\)-local or coordinate-wise equilibrium**.
+
+Let the current best design be \(e^*\). If no reasonable single modification produces a meaningful increase in expected utility,
+
+$$
+\max_{e'\in\mathcal N(e^*)}
+\left[
+EU(e')-EU(e^*)
+\right]
+<\epsilon,
+$$
+
+then the design is stable enough to freeze.
+
+For example, no synthesis agent can materially improve the processing protocol, no characterization agent can add a measurement with meaningful information value, no controls agent can materially improve identifiability, and the feasibility agent identifies no important violation.
+
+At that point:
+
+$$
+\boxed{\text{FREEZE }e^*}
+$$
+
+and stop letting agents endlessly refine it.
+
+---
+
+# 15. Three different stopping decisions
+
+An important distinction emerged between three different stopping criteria.
+
+There is the question of whether to keep modifying the experiment:
+
+$$
+\Delta EU < \epsilon.
+$$
+
+There is the question of whether another round of agent reasoning is worth its computational cost. That can be thought of as a **Value of Computation** problem:
+
+$$
+VOC
+=
+\mathbb E[
+\text{improvement from another reasoning round}
+]
+-
+C_{\text{compute}}.
+$$
+
+And there is the separate question of whether the finalized physical experiment is worth conducting at all:
+
+$$
+\mathrm{EVSI}(e^*) > C(e^*).
+$$
+
+Here,
+
+$$
+C(e)
+$$
+
+may include money, time, materials, instrument availability, risk, labor, etc.
+
+So the system can separately determine when agents should stop thinking, when the experimental specification should stop changing, and whether the lab should actually execute it.
+
+---
+
+# 16. Adversarial audit
+
+After the experiment debate converges, we discussed adding one short adversarial stage.
+
+This agent does **not** try to make the experiment more elaborate.
+
+Its role is simply to search for reasons the experiment may produce misleading or uninterpretable results.
+
+For example:
+
+> Could both \(M_1\) and \(M_2\) generate the same observations?
+
+> Are we changing two variables simultaneously?
+
+> Is the characterization method actually sensitive to the latent variable we're claiming to observe?
+
+> Is there an uncontrolled process parameter capable of producing the same effect?
+
+Only after that audit does the experiment freeze.
+
+---
+
+# 17. Full architecture
+
+Putting everything together:
+
+$$
+\boxed{
+\begin{array}{c}
+\text{Literature }D + \text{Knowledge Graph }K\\
+\downarrow\\
+\text{Evidence-grounded model debate}\\
+\downarrow\\
+M_1,M_2,\ldots,M_n\\
+\downarrow\\
+\text{Evidence tracer / provenance validation}\\
+\downarrow\\
+\text{Model compiler}\\
+\downarrow\\
+\text{Bayesian inference engine}\\
+\downarrow\\
+B=p(M,\theta\mid D,K)\\
+\downarrow\\
+\text{Experiment-design debate}\\
+\downarrow\\
+e=(x,u,m,g,r)\\
+\downarrow\\
+p(O_e\mid e,B)\\
+\downarrow\\
+\text{EIG / EVSI / utility evaluation}\\
+\downarrow\\
+\text{agent revisions}\\
+\downarrow\\
+\Delta EU<\epsilon\\
+\downarrow\\
+\text{adversarial audit}\\
+\downarrow\\
+\textbf{freeze experiment}\\
+\downarrow\\
+\mathrm{EVSI}(e)>C(e)?\\
+\downarrow\\
+\textbf{execute experiment}\\
+\downarrow\\
+O_e\\
+\downarrow\\
+D_{t+1}=D_t\cup O_e\\
+\downarrow\\
+\text{update }p(M,\theta\mid D_{t+1},K)
+\end{array}
+}
+$$
+
+The simplest way to mentally compress the whole system is:
+
+$$
+\boxed{
+\text{Evidence}
+\rightarrow
+\text{Models}
+\rightarrow
+\text{Beliefs}
+\rightarrow
+\text{Experiments}
+\rightarrow
+\text{Evidence}
+}
+$$
+
+The **evidence tracer** keeps claims grounded.
+
+The **model agents** argue about possible explanations of the material system.
+
+The **inference engine** turns those explanations plus evidence into a quantitative belief state.
+
+The **experiment agents** argue about interventions and measurements given that belief state.
+
+The **utility/information calculations** determine whether their proposed modifications actually improve the design.
+
+And after a real experiment is executed, its observations become new evidence and the entire loop updates.
     
     # ==========================================================================
     # Summary
